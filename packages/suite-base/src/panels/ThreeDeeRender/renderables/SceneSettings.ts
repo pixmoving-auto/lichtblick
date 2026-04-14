@@ -16,6 +16,7 @@ import { SceneExtension } from "../SceneExtension";
 import { SettingsTreeEntry } from "../SettingsManager";
 
 export const DEFAULT_LABEL_SCALE_FACTOR = 1;
+const DEFAULT_STATIC_MAP_TOPIC = "/map/vector_map_marker";
 
 export class SceneSettings extends SceneExtension {
   public static extensionId = "foxglove.SceneSettings";
@@ -86,6 +87,25 @@ export class SceneSettings extends SceneExtension {
             ? t("threeDee:takeEffectAfterReboot")
             : undefined,
       },
+      staticMapEnabled: {
+        label: "Static map pin",
+        help: "Keep one map topic visible after seek by re-injecting cached message",
+        input: "boolean",
+        value: config.scene.staticMap?.enabled === true,
+      },
+      staticMapTopic: {
+        label: "Static map topic",
+        input: "string",
+        value: config.scene.staticMap?.topic ?? DEFAULT_STATIC_MAP_TOPIC,
+        placeholder: DEFAULT_STATIC_MAP_TOPIC,
+      },
+      staticMapSource: {
+        label: "Static map file",
+        input: "string",
+        readonly: true,
+        value: config.scene.staticMap?.sourceFileName,
+        placeholder: "Not selected",
+      },
     };
 
     if (process.env.NODE_ENV === "production") {
@@ -96,7 +116,11 @@ export class SceneSettings extends SceneExtension {
         path: ["scene"],
         node: {
           label: t("threeDee:scene"),
-          actions: [{ type: "action", id: "reset-scene", label: t("threeDee:reset") }],
+          actions: [
+            { type: "action", id: "reset-scene", label: t("threeDee:reset") },
+            { type: "action", id: "load-static-map-file", label: "Load static map file" },
+            { type: "action", id: "clear-static-map-file", label: "Clear static map cache" },
+          ],
           fields,
           defaultExpansionState: "collapsed",
           handler,
@@ -122,6 +146,22 @@ export class SceneSettings extends SceneExtension {
     const category = path[0]!;
     const value = action.payload.value;
     if (category === "scene") {
+      if (path[1] === "staticMapEnabled") {
+        this.renderer.updateConfig((draft) => {
+          draft.scene.staticMap ??= {};
+          draft.scene.staticMap.enabled = (value as boolean | undefined) === true;
+        });
+        this.updateSettingsTree();
+        return;
+      }
+      if (path[1] === "staticMapTopic") {
+        this.renderer.updateConfig((draft) => {
+          draft.scene.staticMap ??= {};
+          draft.scene.staticMap.topic = (value as string | undefined)?.trim() || undefined;
+        });
+        this.updateSettingsTree();
+        return;
+      }
       if (path[1] === "debugPicking") {
         this.renderer.debugPicking = (value as boolean | undefined) ?? false;
         this.updateSettingsTree();

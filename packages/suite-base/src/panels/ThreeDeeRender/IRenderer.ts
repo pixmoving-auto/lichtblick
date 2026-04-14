@@ -155,6 +155,12 @@ export type RendererConfig = {
     syncCamera?: boolean;
     /** Toggles visibility of all topics */
     topicsVisible?: boolean;
+    /** Pin one map-like topic as static overlay in 3D (re-injected after seek/clear) */
+    staticMap?: {
+      enabled?: boolean;
+      topic?: string;
+      sourceFileName?: string;
+    };
   };
   publish: {
     /** The type of message to publish when clicking in the scene */

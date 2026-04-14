@@ -10,9 +10,11 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { useLatest } from "react-use";
 import { DeepPartial } from "ts-essentials";
 import { useDebouncedCallback } from "use-debounce";
+import { McapIndexedReader } from "@mcap/core";
 
 import Logger from "@lichtblick/log";
-import { Time, toNanoSec, compare } from "@lichtblick/rostime";
+import { parseChannel, loadDecompressHandlers } from "@lichtblick/mcap-support";
+import { Time, fromNanoSec, toNanoSec, compare } from "@lichtblick/rostime";
 import {
   Immutable,
   LayoutActions,
@@ -33,6 +35,7 @@ import {
   MAX_TRANSFORM_MESSAGES,
 } from "@lichtblick/suite-base/panels/ThreeDeeRender/constants";
 import ThemeProvider from "@lichtblick/suite-base/theme/ThemeProvider";
+import showOpenFilePicker from "@lichtblick/suite-base/util/showOpenFilePicker";
 
 import type { IRenderer, ImageModeConfig, RendererConfig, RendererSubscription } from "./IRenderer";
 import type { Path } from "./LayerErrors";
@@ -54,8 +57,10 @@ import type { LayerSettingsTransform } from "./renderables/FrameAxes";
 import { PublishClickEventMap } from "./renderables/PublishClickTool";
 import { DEFAULT_PUBLISH_SETTINGS } from "./renderables/PublishSettings";
 import { Shared3DPanelState, ThreeDeeRenderProps } from "./types";
+import { BlobReadable } from "../../players/IterablePlayer/Mcap/BlobReadable";
 
 const log = Logger.getLogger(__filename);
+const DEFAULT_STATIC_MAP_TOPIC = "/map/vector_map_marker";
 
 /**
  * A panel that renders a 3D scene. This is a thin wrapper around a `Renderer` instance.
@@ -99,7 +104,7 @@ export function ThreeDeeRender(props: Readonly<ThreeDeeRenderProps>): React.JSX.
       cameraState,
       followMode: partialConfig?.followMode ?? DEFAULT_FOLLOW_MODE,
       followTf: partialConfig?.followTf,
-      scene: partialConfig?.scene ?? {},
+      scene: _.merge({ staticMap: { topic: DEFAULT_STATIC_MAP_TOPIC } }, partialConfig?.scene ?? {}),
       transforms,
       topics: partialConfig?.topics ?? {},
       layers: partialConfig?.layers ?? {},
@@ -201,6 +206,91 @@ export function ThreeDeeRender(props: Readonly<ThreeDeeRenderProps>): React.JSX.
 
   const renderRef = useRef({ needsRender: false });
   const [renderDone, setRenderDone] = useState<(() => void) | undefined>();
+  const staticMapCacheRef = useRef<MessageEvent | undefined>(undefined);
+  const staticMapNeedsReinjectRef = useRef<boolean>(true);
+
+  const loadStaticMapFromLocalFile = useCallback(async () => {
+    const staticMapTopic =
+      configRef.current.scene.staticMap?.topic?.trim() || DEFAULT_STATIC_MAP_TOPIC;
+
+    const handles = await showOpenFilePicker({
+      multiple: false,
+      types: [{ description: "MCAP", accept: { "application/octet-stream": [".mcap"] } }],
+    });
+    const handle = handles[0];
+    if (!handle) {
+      return;
+    }
+
+    const file = await handle.getFile();
+    const decompressHandlers = await loadDecompressHandlers();
+    const reader = await McapIndexedReader.Initialize({
+      readable: new BlobReadable(file),
+      decompressHandlers,
+    });
+
+    const channel = [...reader.channelsById.values()].find((ch) => ch.topic === staticMapTopic);
+    if (!channel) {
+      throw new Error(`Topic "${staticMapTopic}" not found in ${file.name}`);
+    }
+
+    const schemaRecord = reader.schemasById.get(channel.schemaId);
+    const schema = schemaRecord
+      ? { name: schemaRecord.name, encoding: schemaRecord.encoding, data: schemaRecord.data }
+      : undefined;
+
+    const { deserialize } = parseChannel(
+      {
+        messageEncoding: channel.messageEncoding,
+        schema,
+      },
+      { allowEmptySchema: true },
+    );
+
+    let firstMessageLoaded = false;
+    for await (const msg of reader.readMessages({ topics: [staticMapTopic], validateCrcs: false })) {
+      const messageEvent: MessageEvent = {
+        topic: staticMapTopic,
+        schemaName: schema?.name ?? "",
+        receiveTime: fromNanoSec(msg.logTime),
+        publishTime: fromNanoSec(msg.publishTime),
+        message: deserialize(msg.data),
+        sizeInBytes: msg.data.byteLength,
+      };
+      staticMapCacheRef.current = messageEvent;
+      staticMapNeedsReinjectRef.current = false;
+      rendererRef.current?.addMessageEvent(messageEvent);
+      renderRef.current.needsRender = true;
+      setConfig((prev) => ({
+        ...prev,
+        scene: {
+          ...prev.scene,
+          staticMap: {
+            ...prev.scene.staticMap,
+            enabled: true,
+            topic: staticMapTopic,
+            sourceFileName: file.name,
+          },
+        },
+        topics: {
+          ...prev.topics,
+          [staticMapTopic]: {
+            ...prev.topics[staticMapTopic],
+            visible: true,
+          },
+        },
+      }));
+      firstMessageLoaded = true;
+      break;
+    }
+
+    if (!firstMessageLoaded) {
+      throw new Error(`No messages found on topic "${staticMapTopic}" in ${file.name}`);
+    }
+
+    rendererRef.current?.animationFrame();
+    enqueueSnackbarFromParent?.(`Loaded static map from ${file.name}`, "success");
+  }, [configRef, enqueueSnackbarFromParent]);
 
   const schemaSubscriptions = useRendererProperty(
     "schemaSubscriptions",
@@ -244,6 +334,30 @@ export function ThreeDeeRender(props: Readonly<ThreeDeeRenderProps>): React.JSX.
   // Handle user changes in the settings sidebar
   const actionHandler = useCallback(
     (action: SettingsTreeAction) => {
+      if (action.action === "perform-node-action" && action.payload.id === "load-static-map-file") {
+        void loadStaticMapFromLocalFile().catch((error: unknown) => {
+          const message = error instanceof Error ? error.message : String(error);
+          enqueueSnackbarFromParent?.(`Failed to load static map: ${message}`, "error");
+          log.error(error);
+        });
+        return;
+      }
+      if (action.action === "perform-node-action" && action.payload.id === "clear-static-map-file") {
+        staticMapCacheRef.current = undefined;
+        staticMapNeedsReinjectRef.current = true;
+        setConfig((prev) => ({
+          ...prev,
+          scene: {
+            ...prev.scene,
+            staticMap: {
+              ...prev.scene.staticMap,
+              sourceFileName: undefined,
+            },
+          },
+        }));
+        enqueueSnackbarFromParent?.("Cleared static map cache", "info");
+        return;
+      }
       if (renderer) {
         const initialCameraState = renderer.getCameraState();
         renderer.settings.handleAction(action);
@@ -258,7 +372,14 @@ export function ThreeDeeRender(props: Readonly<ThreeDeeRenderProps>): React.JSX.
         }
       }
     },
-    [config.followMode, config.scene.syncCamera, context, renderer],
+    [
+      config.followMode,
+      config.scene.syncCamera,
+      context,
+      enqueueSnackbarFromParent,
+      loadStaticMapFromLocalFile,
+      renderer,
+    ],
   );
 
   // Maintain the settings tree
@@ -347,7 +468,13 @@ export function ThreeDeeRender(props: Readonly<ThreeDeeRenderProps>): React.JSX.
       renderer.config = config;
       renderRef.current.needsRender = true;
     }
+    staticMapNeedsReinjectRef.current = true;
   }, [config, renderer]);
+
+  useEffect(() => {
+    staticMapCacheRef.current = undefined;
+    staticMapNeedsReinjectRef.current = true;
+  }, [config.scene.staticMap?.topic]);
 
   // Update the renderer's reference to `topics` when it changes
   useEffect(() => {
@@ -666,9 +793,19 @@ export function ThreeDeeRender(props: Readonly<ThreeDeeRenderProps>): React.JSX.
     renderer.setCurrentTime(newTimeNs);
     if (didSeek) {
       renderer.handleSeek(oldTimeNs, allFrames);
+      staticMapNeedsReinjectRef.current = true;
+      if (
+        config.scene.staticMap?.enabled === true &&
+        staticMapCacheRef.current &&
+        config.scene.staticMap.topic
+      ) {
+        renderer.addMessageEvent(staticMapCacheRef.current);
+        staticMapNeedsReinjectRef.current = false;
+        renderRef.current.needsRender = true;
+      }
       setDidSeek(false);
     }
-  }, [currentTime, renderer, didSeek, allFrames]);
+  }, [allFrames, config.scene.staticMap?.enabled, config.scene.staticMap?.topic, currentTime, didSeek, renderer]);
 
   // Keep the renderer colorScheme and backgroundColor up to date
   useEffect(() => {
@@ -697,12 +834,31 @@ export function ThreeDeeRender(props: Readonly<ThreeDeeRenderProps>): React.JSX.
       return;
     }
 
+    const staticMapEnabled = config.scene.staticMap?.enabled === true;
+    const staticMapTopic = config.scene.staticMap?.topic;
+    let sawStaticMapInFrame = false;
+
     for (const message of currentFrameMessages) {
+      if (staticMapEnabled && staticMapTopic && message.topic === staticMapTopic) {
+        staticMapCacheRef.current = message;
+        staticMapNeedsReinjectRef.current = false;
+        sawStaticMapInFrame = true;
+      }
       renderer.addMessageEvent(message);
     }
 
+    if (
+      staticMapEnabled &&
+      !sawStaticMapInFrame &&
+      staticMapNeedsReinjectRef.current === true &&
+      staticMapCacheRef.current
+    ) {
+      renderer.addMessageEvent(staticMapCacheRef.current);
+      staticMapNeedsReinjectRef.current = false;
+    }
+
     renderRef.current.needsRender = true;
-  }, [currentFrameMessages, renderer]);
+  }, [config.scene.staticMap?.enabled, config.scene.staticMap?.topic, currentFrameMessages, renderer]);
 
   // Update the renderer when the camera moves
   useEffect(() => {
