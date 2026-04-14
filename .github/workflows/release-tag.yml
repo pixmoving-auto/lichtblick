@@ -1,0 +1,72 @@
+name: Release From Tag
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 20
+
+      - name: Enable corepack
+        run: corepack enable yarn
+
+      - name: Install dependencies
+        run: yarn install --immutable
+
+      - name: Resolve version from tag
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_ENV"
+          echo "version=${VERSION}" >> "$GITHUB_ENV"
+
+      - name: Build prod files
+        run: |
+          yarn run desktop:build:prod
+          yarn run web:build:prod
+
+      - name: Build Windows
+        run: yarn run package:win --config.extraMetadata.version=${{ env.version }}
+
+      - name: Build Linux
+        run: yarn run package:linux --config.extraMetadata.version=${{ env.version }}
+
+      - name: Build macOS
+        run: yarn run package:darwin --config.extraMetadata.version=${{ env.version }}
+
+      - name: Create web static files tarball
+        run: tar -czf dist/lichtblick-web.tar.gz -C web/.webpack .
+
+      - name: Create or update GitHub Release
+        uses: ncipollo/release-action@v1
+        with:
+          tag: ${{ env.tag }}
+          name: ${{ env.tag }}
+          generateReleaseNotes: true
+          allowUpdates: true
+          token: ${{ secrets.GITHUB_TOKEN }}
+          artifacts: |
+            dist/lichtblick-${{ env.version }}-linux-amd64.deb
+            dist/lichtblick-${{ env.version }}-linux-x64.tar.gz
+            dist/lichtblick-${{ env.version }}-linux-arm64.deb
+            dist/lichtblick-${{ env.version }}-linux-arm64.tar.gz
+            dist/lichtblick-${{ env.version }}-mac-universal.dmg
+            dist/lichtblick-${{ env.version }}-win.exe
+            dist/lichtblick-web.tar.gz
+            dist/latest-linux.yml
+            dist/latest-mac.yml
+            dist/latest.yml
