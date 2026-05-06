@@ -74,7 +74,7 @@ Launch the development environment:
 
 ```sh
 # To launch the desktop app (run scripts in different terminals):
-$ yarn desktop:serve        # start webpack dev server
+$ yarn desktop:serve        # start webpack dev server on http://localhost:8082
 $ yarn desktop:start        # launch electron (make sure the desktop:serve finished to build)
 
 # To launch the web app:
@@ -111,6 +111,32 @@ $ yarn run clean
 ```
 
 - The desktop builds are located in the `dist` directory, and the web builds are found in the `web/.webpack` directory.
+
+## :package: Release
+
+This repository publishes desktop builds for Linux, Windows, and macOS from tags that match `vX.Y.Z-map.N`.
+
+Before releasing, make sure `package.json` already has the base version you want to ship, for example `1.24.3` for a tag like `v1.24.3-map.3`.
+
+Once your release commit is already on the repository default branch, the fastest release flow is:
+
+```sh
+$ git push origin HEAD
+$ yarn release:tag
+```
+
+The second command will:
+
+- fetch remote tags
+- create the next tag in your current format, such as `v1.24.3-map.3`
+- push that tag to GitHub
+- trigger `.github/workflows/release-tag.yml`
+
+If you want to preview the next tag without creating it:
+
+```sh
+$ yarn release:tag:dry-run
+```
 
 ## :warning: Note on Linux dependencies (.tar.gz only)
 

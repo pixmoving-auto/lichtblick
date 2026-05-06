@@ -13,6 +13,7 @@ import { WebpackArgv } from "@lichtblick/suite-base/WebpackArgv";
 
 import { WebpackConfigParams } from "./WebpackConfigParams";
 import { createCommonWebpackConfig } from "./webpackCommonConfig";
+import { getDesktopDevServerPort } from "./webpackDevServerPort";
 
 // Load environment variables from .env
 dotenv.config({ path: path.resolve(__dirname, "../../../.env") });
@@ -36,12 +37,13 @@ export const webpackMainConfig =
     }
 
     const common = createCommonWebpackConfig(params, { isDev });
+    const devServerPort = getDesktopDevServerPort(argv.port);
 
     // When running under a development server the renderer entry comes from the server.
     // When making static builds (for packaging), the renderer entry is a file on disk.
     // This switches between the two and is injected below via DefinePlugin as MAIN_WINDOW_WEBPACK_ENTRY
     const rendererEntry = isServe
-      ? `"http://${argv.host ?? "localhost"}:8080/renderer/index.html"`
+      ? `"http://${argv.host ?? "localhost"}:${devServerPort}/renderer/index.html"`
       : "`file://${require('path').join(__dirname, '..', 'renderer', 'index.html')}`";
 
     return {

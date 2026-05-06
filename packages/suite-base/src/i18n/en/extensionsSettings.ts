@@ -8,5 +8,8 @@ export const extensionsSettings = {
     "Failed to retrieve the list of available marketplace extensions",
   checkInternetConnection: "Check your internet connection and try again.",
   searchExtensions: "Search extensions...",
+  installLocalExtension: "Install local extension...",
+  installingLocalExtension: "Installing...",
+  failedToInstallLocalExtension: "Failed to install local extension",
   available: "Available",
 };

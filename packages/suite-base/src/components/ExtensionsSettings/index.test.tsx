@@ -3,7 +3,7 @@
 // SPDX-FileCopyrightText: Copyright (C) 2023-2026 Bayerische Motoren Werke Aktiengesellschaft (BMW AG)<lichtblick@bmwgroup.com>
 // SPDX-License-Identifier: MPL-2.0
 
-import { render, screen, fireEvent } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useTranslation } from "react-i18next";
 import "@testing-library/jest-dom";
@@ -11,6 +11,8 @@ import { AsyncState } from "react-use/lib/useAsyncFn";
 
 import useExtensionSettings from "@lichtblick/suite-base/components/ExtensionsSettings/hooks/useExtensionSettings";
 import { UseExtensionSettingsHook } from "@lichtblick/suite-base/components/ExtensionsSettings/types";
+import { useAnalytics } from "@lichtblick/suite-base/context/AnalyticsContext";
+import { useExtensionCatalog } from "@lichtblick/suite-base/context/ExtensionCatalogContext";
 import { ExtensionMarketplaceDetail } from "@lichtblick/suite-base/context/ExtensionMarketplaceContext";
 import { BasicBuilder } from "@lichtblick/test-builders";
 
@@ -18,6 +20,10 @@ import ExtensionsSettings from "./index";
 
 jest.mock("@lichtblick/suite-base/context/ExtensionCatalogContext", () => ({
   useExtensionCatalog: jest.fn(),
+}));
+
+jest.mock("@lichtblick/suite-base/context/AnalyticsContext", () => ({
+  useAnalytics: jest.fn(),
 }));
 
 jest.mock("@lichtblick/suite-base/components/ExtensionsSettings/hooks/useExtensionSettings");
@@ -39,6 +45,9 @@ jest.mock("@lichtblick/suite-base/components/ExtensionDetails", () => ({
 describe("ExtensionsSettings", () => {
   const mockSetUndebouncedFilterText = jest.fn();
   const mockRefreshMarketplaceEntries = jest.fn();
+  const mockInstallExtensions = jest.fn();
+  const mockUninstallExtension = jest.fn();
+  const mockLogEvent = jest.fn();
 
   function setUpHook(props?: Partial<UseExtensionSettingsHook>) {
     (useExtensionSettings as jest.Mock).mockReturnValue({
@@ -73,6 +82,32 @@ describe("ExtensionsSettings", () => {
   beforeEach(() => {
     jest.clearAllMocks();
     setUpHook();
+    mockInstallExtensions.mockResolvedValue([
+      {
+        success: true,
+        info: {
+          id: "publisher.localextension",
+          name: "localextension",
+          displayName: "Local Extension",
+          publisher: "Publisher",
+          version: "1.0.0",
+          qualifiedName: "localextension",
+        },
+      },
+    ]);
+
+    (useExtensionCatalog as jest.Mock).mockImplementation((selector) =>
+      selector({
+        installedExtensions: [],
+        downloadExtension: jest.fn(),
+        installExtensions: mockInstallExtensions,
+        uninstallExtension: mockUninstallExtension,
+      }),
+    );
+
+    (useAnalytics as jest.Mock).mockReturnValue({
+      logEvent: mockLogEvent,
+    });
 
     (useTranslation as jest.Mock).mockReturnValue({
       t: (key: string) => key,
@@ -136,5 +171,33 @@ describe("ExtensionsSettings", () => {
     const closeExtensionButton = screen.getByTestId("mockCloseExtension");
     await userEvent.click(closeExtensionButton);
     expect(screen.queryByTestId("mock-extension-details")).not.toBeInTheDocument();
+  });
+
+  it("installs a local foxe file from the file picker", async () => {
+    render(<ExtensionsSettings />);
+
+    const foxeFile = new File(["foxe data"], "local-extension.foxe", {
+      type: "application/octet-stream",
+    });
+    foxeFile.arrayBuffer = async () =>
+      await Promise.resolve(new TextEncoder().encode("foxe data").buffer);
+
+    fireEvent.change(screen.getByTestId("local-extension-file-input"), {
+      target: { files: [foxeFile] },
+    });
+
+    await waitFor(() => {
+      expect(mockInstallExtensions).toHaveBeenCalledWith("local", [
+        {
+          buffer: expect.any(Uint8Array),
+          file: foxeFile,
+        },
+      ]);
+    });
+    await waitFor(() => {
+      expect(mockLogEvent).toHaveBeenCalledWith("Studio: Extension Installed", {
+        type: "publisher.localextension",
+      });
+    });
   });
 });

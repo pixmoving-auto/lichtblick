@@ -13,6 +13,7 @@ type WebpackArgv = {
     WEBPACK_BUILD?: boolean;
   };
   host?: string;
+  port?: number | string;
 };
 
 export type { WebpackArgv };

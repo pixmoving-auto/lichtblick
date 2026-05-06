@@ -1,12 +1,16 @@
-name: Release From Tag
+name: Release From Map Tag
 
 on:
   push:
     tags:
-      - "v*"
+      - "v*-map.*"
 
 permissions:
   contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build-and-release:
@@ -21,18 +25,31 @@ jobs:
         with:
           node-version: 20
 
+      - name: Validate tag format
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+
+          if [[ ! "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-map\.([0-9]+)$ ]]; then
+            echo "Tag must match vX.Y.Z-map.N, got: $TAG" >&2
+            exit 1
+          fi
+
+          BASE_VERSION="${BASH_REMATCH[1]}"
+          PACKAGE_VERSION="$(node -p "require('./package.json').version")"
+
+          if [[ "$BASE_VERSION" != "$PACKAGE_VERSION" ]]; then
+            echo "Tag base version ${BASE_VERSION} does not match package.json version ${PACKAGE_VERSION}" >&2
+            exit 1
+          fi
+
+          echo "tag=${TAG}" >> "$GITHUB_ENV"
+          echo "version=${TAG#v}" >> "$GITHUB_ENV"
+
       - name: Enable corepack
         run: corepack enable yarn
 
       - name: Install dependencies
         run: yarn install --immutable
-
-      - name: Resolve version from tag
-        run: |
-          TAG="${GITHUB_REF_NAME}"
-          VERSION="${TAG#v}"
-          echo "tag=${TAG}" >> "$GITHUB_ENV"
-          echo "version=${VERSION}" >> "$GITHUB_ENV"
 
       - name: Build prod files
         run: |

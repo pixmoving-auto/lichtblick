@@ -12,6 +12,7 @@ import type { Configuration } from "webpack";
 import { WebpackArgv } from "@lichtblick/suite-base/WebpackArgv";
 
 import { WebpackConfigParams } from "./WebpackConfigParams";
+import { getDesktopDevServerPort } from "./webpackDevServerPort";
 
 import "webpack-dev-server";
 
@@ -19,6 +20,7 @@ export const webpackDevServerConfig =
   (params: WebpackConfigParams) =>
   (_: unknown, argv: WebpackArgv): Configuration => {
     const isRelease = argv.mode === "production";
+    const port = getDesktopDevServerPort(argv.port);
 
     // The appdata directory is derived from the product name. To have a separate directory
     // for our production and development builds we change the product name when using dev or serve.
@@ -37,6 +39,7 @@ export const webpackDevServerConfig =
       },
 
       devServer: {
+        port,
         static: {
           directory: params.outputPath,
         },

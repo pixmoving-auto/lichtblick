@@ -131,5 +131,47 @@ describe("webpackMainConfig", () => {
       expect(config.entry).toBe("./index.ts");
       expect(config.output?.path).toContain("main");
     });
+
+    it("should use the default desktop dev server port in serve mode", () => {
+      // Given
+      const params = createTestParams();
+      const argv: WebpackArgv = {
+        mode: "development",
+        env: { WEBPACK_SERVE: true },
+      };
+
+      // When
+      const config = webpackMainConfig(params)({}, argv);
+      const definePlugin = (config.plugins as any[]).find(
+        (plugin) => plugin.definitions?.MAIN_WINDOW_WEBPACK_ENTRY != undefined,
+      );
+
+      // Then
+      expect(definePlugin.definitions.MAIN_WINDOW_WEBPACK_ENTRY).toBe(
+        '"http://localhost:8082/renderer/index.html"',
+      );
+    });
+
+    it("should use a custom desktop dev server port in serve mode", () => {
+      // Given
+      const params = createTestParams();
+      const argv: WebpackArgv = {
+        mode: "development",
+        env: { WEBPACK_SERVE: true },
+        host: "127.0.0.1",
+        port: 8090,
+      };
+
+      // When
+      const config = webpackMainConfig(params)({}, argv);
+      const definePlugin = (config.plugins as any[]).find(
+        (plugin) => plugin.definitions?.MAIN_WINDOW_WEBPACK_ENTRY != undefined,
+      );
+
+      // Then
+      expect(definePlugin.definitions.MAIN_WINDOW_WEBPACK_ENTRY).toBe(
+        '"http://127.0.0.1:8090/renderer/index.html"',
+      );
+    });
   });
 });
