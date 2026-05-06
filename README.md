@@ -118,7 +118,7 @@ This repository publishes desktop builds for Linux, Windows, and macOS from tags
 
 Before releasing, make sure `package.json` already has the base version you want to ship, for example `1.24.3` for a tag like `v1.24.3-map.3`.
 
-Once your release commit is already on the repository default branch, the fastest release flow is:
+Once your release commit is already pushed to the current remote branch, the fastest release flow is:
 
 ```sh
 $ git push origin HEAD

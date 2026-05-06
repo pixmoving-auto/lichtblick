@@ -28,18 +28,52 @@ if (!/^\d+\.\d+\.\d+$/.test(baseVersion)) {
   );
 }
 
-const remoteHeadRef = run("git", ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]);
-const defaultBranch = remoteHeadRef.replace(/^origin\//, "");
+let upstreamRef = "";
+try {
+  upstreamRef = run("git", ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]);
+} catch (error) {
+  // fall through and try origin/<current-branch>
+}
 
-run("git", ["fetch", "origin", defaultBranch, "--tags"]);
+const currentBranch = run("git", ["branch", "--show-current"]);
+
+let upstreamRemote = "origin";
+let upstreamBranch = currentBranch;
+
+if (upstreamRef) {
+  [upstreamRemote, ...upstreamBranch] = upstreamRef.split("/");
+  upstreamBranch = upstreamBranch.join("/");
+} else if (!currentBranch) {
+  if (!dryRun) {
+    throw new Error("Detached HEAD is not supported for release tagging. Check out a branch first.");
+  }
+}
+
+if (upstreamBranch) {
+  run("git", ["fetch", upstreamRemote, upstreamBranch, "--tags"]);
+} else {
+  run("git", ["fetch", "origin", "--tags"]);
+}
 
 const headSha = run("git", ["rev-parse", "HEAD"]);
-const originDefaultSha = run("git", ["rev-parse", `origin/${defaultBranch}`]);
 
-if (!dryRun && headSha !== originDefaultSha) {
-  throw new Error(
-    `HEAD does not match origin/${defaultBranch}. Push the default branch first with: git push origin HEAD`,
-  );
+if (!dryRun && upstreamBranch) {
+  const remoteBranchRef = upstreamRef || `${upstreamRemote}/${upstreamBranch}`;
+  let upstreamSha = "";
+
+  try {
+    upstreamSha = run("git", ["rev-parse", remoteBranchRef]);
+  } catch (error) {
+    throw new Error(
+      `Remote branch ${remoteBranchRef} was not found. Push it first with: git push -u ${upstreamRemote} HEAD`,
+    );
+  }
+
+  if (headSha !== upstreamSha) {
+    throw new Error(
+      `HEAD does not match ${remoteBranchRef}. Push the current branch first with: git push ${upstreamRemote} HEAD`,
+    );
+  }
 }
 
 const escapedVersion = escapeRegExp(baseVersion);
