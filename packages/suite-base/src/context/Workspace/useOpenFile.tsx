@@ -17,6 +17,38 @@ import { FILE_ACCEPT_TYPE } from "@lichtblick/suite-base/context/Workspace/const
 import { normalizeExtensions } from "@lichtblick/suite-base/context/Workspace/utils";
 import showOpenFilePicker from "@lichtblick/suite-base/util/showOpenFilePicker";
 
+async function selectFilesWithInput(accept: string): Promise<File[]> {
+  return await new Promise<File[]>((resolve) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.multiple = true;
+    input.accept = accept;
+    input.style.display = "none";
+
+    input.addEventListener(
+      "change",
+      () => {
+        const files = Array.from(input.files ?? []);
+        input.remove();
+        resolve(files);
+      },
+      { once: true },
+    );
+
+    input.addEventListener(
+      "cancel",
+      () => {
+        input.remove();
+        resolve([]);
+      },
+      { once: true },
+    );
+
+    document.body.appendChild(input);
+    input.click();
+  });
+}
+
 export function useOpenFile(sources: readonly IDataSourceFactory[]): () => Promise<void> {
   const { selectSource } = usePlayerSelection();
 
@@ -41,7 +73,7 @@ export function useOpenFile(sources: readonly IDataSourceFactory[]): () => Promi
   );
 
   return useCallback(async () => {
-    const filesHandle = await showOpenFilePicker({
+    const pickerOptions = {
       multiple: true,
       types: [
         {
@@ -51,20 +83,24 @@ export function useOpenFile(sources: readonly IDataSourceFactory[]): () => Promi
           },
         },
       ],
-    });
-    if (filesHandle.length === 0) {
+    } satisfies OpenFilePickerOptions;
+
+    const supportsFileSystemAccessApi = typeof window.showOpenFilePicker === "function";
+    const filesHandle = supportsFileSystemAccessApi
+      ? await showOpenFilePicker(pickerOptions)
+      : [];
+    const selectedFiles = supportsFileSystemAccessApi
+      ? await Promise.all(filesHandle.map(async (handle) => await handle.getFile()))
+      : await selectFilesWithInput(normalizeExtensionsArray.join(","));
+
+    if (selectedFiles.length === 0) {
       return;
     }
 
-    const processedFiles = await Promise.all(
-      filesHandle.map(async (handle) => {
-        const file = await handle.getFile();
-        return {
-          file,
-          extension: path.extname(file.name),
-        };
-      }),
-    );
+    const processedFiles = selectedFiles.map((file) => ({
+      file,
+      extension: path.extname(file.name),
+    }));
 
     const uniqueExtensions = new Set(processedFiles.map(({ extension }) => extension));
     if (uniqueExtensions.size > 1) {
@@ -101,9 +137,15 @@ export function useOpenFile(sources: readonly IDataSourceFactory[]): () => Promi
     if (extension !== ".mcap" && processedFiles.length > 1) {
       throwErrorAndSnackbar(`The application only support multiple files for MCAP extension.`);
     }
-    selectSource(matchingSources[0]!.id, {
-      type: "file",
-      handles: filesHandle,
-    });
+    selectSource(matchingSources[0]!.id,
+      supportsFileSystemAccessApi
+        ? {
+            type: "file",
+            handles: filesHandle,
+          }
+        : {
+            type: "file",
+            files: selectedFiles,
+          });
   }, [allExtensions, normalizeExtensionsArray, selectSource, sources]);
 }
