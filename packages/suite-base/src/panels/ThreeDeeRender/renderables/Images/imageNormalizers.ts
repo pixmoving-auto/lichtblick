@@ -48,6 +48,18 @@ export function normalizeRosCompressedImage(
   };
 }
 
+export function normalizeRosCompressedVideo(
+  message: PartialMessage<RosCompressedImage>,
+): CompressedVideo {
+  const header = normalizeHeader(message.header);
+  return {
+    timestamp: header.stamp,
+    frame_id: header.frame_id,
+    format: message.format ?? "",
+    data: normalizeByteArray(message.data),
+  };
+}
+
 export function normalizeRawImage(message: PartialMessage<RawImage>): RawImage {
   return {
     timestamp: normalizeTime(message.timestamp),

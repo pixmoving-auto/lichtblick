@@ -36,6 +36,7 @@ import {
   normalizeCompressedVideo,
   normalizeRawImage,
   normalizeRosCompressedImage,
+  normalizeRosCompressedVideo,
   normalizeRosImage,
 } from "@lichtblick/suite-base/panels/ThreeDeeRender/renderables/Images/imageNormalizers";
 import { normalizeCameraInfo } from "@lichtblick/suite-base/panels/ThreeDeeRender/renderables/projections";
@@ -196,6 +197,11 @@ export class MessageHandler implements IMessageHandler {
   public handleRosCompressedImage = (
     messageEvent: PartialMessageEvent<RosCompressedImage>,
   ): void => {
+    const format = messageEvent.message.format?.toLowerCase() ?? "";
+    if (format.includes("h264") || format.includes("h265") || format.includes("vp9") || format.includes("av1")) {
+      this.handleImage(messageEvent, normalizeRosCompressedVideo(messageEvent.message));
+      return;
+    }
     this.handleImage(messageEvent, normalizeRosCompressedImage(messageEvent.message));
   };
 
