@@ -14,6 +14,9 @@ import {
   decodeCompressedVideoToBitmap,
   decodeRawImage,
   emptyVideoFrame,
+  getUnsupportedVideoFormatReason,
+  isKnownVideoFormat,
+  isSupportedVideoFormat,
 } from "./decodeImage";
 import { Image as RosImage } from "../../ros";
 
@@ -76,14 +79,46 @@ describe("getVideoDecoderConfig", () => {
   });
 });
 
+describe("video format helpers", () => {
+  it("identifies known video formats", () => {
+    expect(isKnownVideoFormat("h264")).toBe(true);
+    expect(isKnownVideoFormat("h265")).toBe(true);
+    expect(isKnownVideoFormat("hevc")).toBe(true);
+    expect(isKnownVideoFormat("compressed/h265")).toBe(true);
+    expect(isKnownVideoFormat("jpeg")).toBe(false);
+  });
+
+  it("identifies supported video formats", () => {
+    expect(isSupportedVideoFormat("h264")).toBe(true);
+    expect(isSupportedVideoFormat("H264")).toBe(true);
+    expect(isSupportedVideoFormat("h265")).toBe(true);
+  });
+
+  it("returns a clear reason for unsupported video formats", () => {
+    expect(getUnsupportedVideoFormatReason("h265")).toBeUndefined();
+    expect(getUnsupportedVideoFormatReason("jpeg")).toBeUndefined();
+    expect(getUnsupportedVideoFormatReason("h264")).toBeUndefined();
+    expect(getUnsupportedVideoFormatReason("vp9")).toBe(
+      "Unsupported video format vp9. This build currently supports h264 and h265/hevc only.",
+    );
+  });
+});
+
 describe("decodeCompressedVideoToBitmap", () => {
   it("should decode a compressed video frame to an ImageBitmap", async () => {
     const mockVideoFrame = createMockVideoFrame();
     const mockVideoPlayer = {
       isInitialized: jest.fn().mockReturnValue(true),
       decode: jest.fn().mockResolvedValue(new ImageBitmap()),
+      lastVideoFrame: undefined,
+      lastImageBitmap: undefined,
     } as unknown as VideoPlayer;
-    const bitmap = await decodeCompressedVideoToBitmap(mockVideoFrame, mockVideoPlayer, BigInt(0));
+    const bitmap = await decodeCompressedVideoToBitmap(
+      mockVideoFrame,
+      { data: mockVideoFrame.data, status: "ok", type: "key" },
+      mockVideoPlayer,
+      BigInt(0),
+    );
     expect(bitmap).toBeInstanceOf(ImageBitmap);
     expect(mockVideoPlayer.lastImageBitmap).toBeDefined();
   });
@@ -93,9 +128,15 @@ describe("decodeCompressedVideoToBitmap", () => {
     const mockVideoPlayer = {
       isInitialized: jest.fn().mockReturnValue(false),
       codedSize: jest.fn(),
+      lastImageBitmap: undefined,
     } as unknown as VideoPlayer;
 
-    const bitmap = await decodeCompressedVideoToBitmap(mockVideoFrame, mockVideoPlayer, BigInt(0));
+    const bitmap = await decodeCompressedVideoToBitmap(
+      mockVideoFrame,
+      { data: mockVideoFrame.data, status: "ok", type: "key" },
+      mockVideoPlayer,
+      BigInt(0),
+    );
     expect(bitmap).toBeInstanceOf(ImageBitmap);
     expect(mockVideoPlayer.lastImageBitmap).toBeUndefined();
   });

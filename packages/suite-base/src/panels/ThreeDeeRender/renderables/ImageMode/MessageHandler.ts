@@ -31,6 +31,7 @@ import {
   CompressedVideo,
   getTimestampFromImage,
 } from "@lichtblick/suite-base/panels/ThreeDeeRender/renderables/Images/ImageTypes";
+import { isKnownVideoFormat } from "@lichtblick/suite-base/panels/ThreeDeeRender/renderables/Images/decodeImage";
 import {
   normalizeCompressedImage,
   normalizeCompressedVideo,
@@ -198,7 +199,7 @@ export class MessageHandler implements IMessageHandler {
     messageEvent: PartialMessageEvent<RosCompressedImage>,
   ): void => {
     const format = messageEvent.message.format?.toLowerCase() ?? "";
-    if (format.includes("h264") || format.includes("h265") || format.includes("vp9") || format.includes("av1")) {
+    if (isKnownVideoFormat(format)) {
       this.handleImage(messageEvent, normalizeRosCompressedVideo(messageEvent.message));
       return;
     }

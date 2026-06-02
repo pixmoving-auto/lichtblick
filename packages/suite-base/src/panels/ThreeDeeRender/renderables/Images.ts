@@ -23,6 +23,7 @@ import {
   ImageUserData,
 } from "./Images/ImageRenderable";
 import { ALL_CAMERA_INFO_SCHEMAS, AnyImage, CompressedVideo } from "./Images/ImageTypes";
+import { filterCompressedVideoQueue } from "./Images/filterCompressedVideoQueue";
 import {
   normalizeCompressedImage,
   normalizeCompressedVideo,
@@ -122,7 +123,7 @@ export class Images extends SceneExtension<ImageRenderable> {
         schemaNames: ROS_COMPRESSED_IMAGE_DATATYPES,
         subscription: {
           handler: this.#handleRosCompressedImage,
-          filterQueue: onlyLastByTopicMessage,
+          filterQueue: filterCompressedVideoQueue,
         },
       },
       {
@@ -146,7 +147,7 @@ export class Images extends SceneExtension<ImageRenderable> {
         schemaNames: COMPRESSED_VIDEO_DATATYPES,
         subscription: {
           handler: this.#handleCompressedVideo,
-          filterQueue: onlyLastByTopicMessage,
+          filterQueue: filterCompressedVideoQueue,
         },
       },
     ];

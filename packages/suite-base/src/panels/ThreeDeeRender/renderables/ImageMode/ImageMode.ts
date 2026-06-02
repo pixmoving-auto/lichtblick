@@ -64,10 +64,8 @@ import {
   ImageRenderableSettings,
   ImageUserData,
 } from "@lichtblick/suite-base/panels/ThreeDeeRender/renderables/Images/ImageRenderable";
-import {
-  AnyImage,
-  getFrameIdFromImage,
-} from "@lichtblick/suite-base/panels/ThreeDeeRender/renderables/Images/ImageTypes";
+import { AnyImage, getFrameIdFromImage } from "@lichtblick/suite-base/panels/ThreeDeeRender/renderables/Images/ImageTypes";
+import { filterCompressedVideoQueue } from "@lichtblick/suite-base/panels/ThreeDeeRender/renderables/Images/filterCompressedVideoQueue";
 import {
   cameraInfosEqual,
   normalizeCameraInfo,
@@ -248,7 +246,7 @@ export class ImageMode
         subscription: {
           handler: this.messageHandler.handleRosCompressedImage,
           shouldSubscribe: this.imageShouldSubscribe,
-          filterQueue: this.#filterMessageQueue.bind(this),
+          filterQueue: this.#filterCompressedVideoMessageQueue.bind(this),
         },
       },
       {
@@ -275,7 +273,7 @@ export class ImageMode
         subscription: {
           handler: this.messageHandler.handleCompressedVideo,
           shouldSubscribe: this.imageShouldSubscribe,
-          filterQueue: this.#filterMessageQueue.bind(this),
+          filterQueue: this.#filterCompressedVideoMessageQueue.bind(this),
         },
       },
     ];
@@ -288,6 +286,15 @@ export class ImageMode
       return msgs.slice(msgs.length - 1);
     }
     return msgs;
+  }
+
+  #filterCompressedVideoMessageQueue<T extends { format: string; data: Uint8Array }>(
+    msgs: MessageEvent<T>[],
+  ): MessageEvent<T>[] {
+    if (this.getImageModeSettings().synchronize) {
+      return msgs;
+    }
+    return filterCompressedVideoQueue(msgs);
   }
 
   public override dispose(): void {
@@ -304,6 +311,7 @@ export class ImageMode
     // To avoid flickering while seeking or changing subscriptions, we avoid clearing the
     // ImageRenderable for a short timeout. When a new image message arrives, we cancel the timeout,
     // so the old image will continue displaying until the new one has been decoded.
+    this.imageRenderable?.videoPlayer?.resetForSeek();
     if (this.#removeImageTimeout == undefined) {
       this.#removeImageTimeout = setTimeout(() => {
         this.#removeImageTimeout = undefined;

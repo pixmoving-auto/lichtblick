@@ -23,12 +23,44 @@ import {
   decodeUYVY,
   decodeYUYV,
 } from "@lichtblick/den/image";
-import { H264, VideoPlayer } from "@lichtblick/den/video";
-import { toMicroSec } from "@lichtblick/rostime";
+import { H264 as H264Parser, H265 as H265Parser, VideoPlayer } from "@lichtblick/den/video";
+import { toNanoSec } from "@lichtblick/rostime";
 
 import { CompressedImageTypes, CompressedVideo } from "./ImageTypes";
+import { PreparedVideoFrame, PreparedVideoFrameStatus, PrepareVideoFrameContext } from "./types";
 import { Image as RosImage } from "../../ros";
 import { ColorModeSettings, getColorConverter } from "../colorMode";
+
+export enum VideoCodec {
+  H264 = "h264",
+  H265 = "h265",
+}
+
+export function canonicalVideoCodec(format: string): VideoCodec | undefined {
+  const normalizedFormat = format.toLowerCase();
+  if (normalizedFormat.includes("h264")) {
+    return VideoCodec.H264;
+  }
+  if (normalizedFormat.includes("h265") || normalizedFormat.includes("hevc")) {
+    return VideoCodec.H265;
+  }
+  return undefined;
+}
+
+export function isKnownVideoFormat(format: string): boolean {
+  return canonicalVideoCodec(format) != undefined;
+}
+
+export function isSupportedVideoFormat(format: string): boolean {
+  return canonicalVideoCodec(format) != undefined;
+}
+
+export function getUnsupportedVideoFormatReason(format: string): string | undefined {
+  if (!format.toLowerCase().includes("vp9") && !format.toLowerCase().includes("av1")) {
+    return undefined;
+  }
+  return `Unsupported video format ${format}. This build currently supports h264 and h265/hevc only.`;
+}
 
 export async function decodeCompressedImageToBitmap(
   image: CompressedImageTypes,
@@ -38,29 +70,77 @@ export async function decodeCompressedImageToBitmap(
   return await createImageBitmap(bitmapData, { resizeWidth });
 }
 
-export function isVideoKeyframe(frameMsg: CompressedVideo): boolean {
-  switch (frameMsg.format) {
-    case "h264": {
-      // Search for an IDR NAL unit to determine if this is a keyframe
-      return H264.IsKeyframe(frameMsg.data);
-    }
+export function isVideoKeyframe(frameMsg: Pick<CompressedVideo, "data" | "format">): boolean {
+  switch (canonicalVideoCodec(frameMsg.format)) {
+    case VideoCodec.H264:
+      return H264Parser.IsKeyframe(frameMsg.data);
+    case VideoCodec.H265:
+      return H265Parser.IsKeyframe(frameMsg.data);
   }
   return false;
 }
 
-export function getVideoDecoderConfig(frameMsg: CompressedVideo): VideoDecoderConfig | undefined {
-  switch (frameMsg.format) {
-    case "h264": {
-      // Search for an SPS NAL unit to initialize the decoder. This should precede each keyframe
-      return H264.ParseDecoderConfig(frameMsg.data);
-    }
+export function getVideoDecoderConfig(
+  frameMsg: Pick<CompressedVideo, "data" | "format">,
+): VideoDecoderConfig | undefined {
+  switch (canonicalVideoCodec(frameMsg.format)) {
+    case VideoCodec.H264:
+      return H264Parser.ParseDecoderConfig(frameMsg.data);
+    case VideoCodec.H265:
+      return H265Parser.ParseDecoderConfig(frameMsg.data);
   }
-
   return undefined;
 }
 
+export function prepareVideoFrame(
+  frameMsg: Pick<CompressedVideo, "data" | "format">,
+  context?: PrepareVideoFrameContext,
+): PreparedVideoFrame {
+  switch (canonicalVideoCodec(frameMsg.format)) {
+    case VideoCodec.H265: {
+      const frameInfo = H265Parser.InspectFrame(frameMsg.data, context?.h265);
+      if (frameInfo.bitstreamFormat === "unknown" || frameInfo.normalizedData == undefined) {
+        return {
+          data: frameMsg.data,
+          status: PreparedVideoFrameStatus.UnsupportedBitstream,
+          diagnostics: "unsupported H.265 bitstream format",
+          type: "delta",
+        };
+      }
+      if (frameInfo.frameType === "B") {
+        return {
+          data: frameInfo.normalizedData,
+          status: PreparedVideoFrameStatus.UnsupportedBFrame,
+          diagnostics: "H.265 B frames are not supported",
+          type: "delta",
+        };
+      }
+
+      const type = frameInfo.isKeyframe ? "key" : "delta";
+      return {
+        data:
+          type === "key"
+            ? frameInfo.normalizedData
+            : (H265Parser.StripParameterSets(frameInfo.normalizedData) ?? frameInfo.normalizedData),
+        decoderConfig: H265Parser.ParseDecoderConfig(frameInfo.normalizedData),
+        status: PreparedVideoFrameStatus.Ok,
+        type,
+      };
+    }
+    case VideoCodec.H264:
+    default:
+      return {
+        data: frameMsg.data,
+        decoderConfig: getVideoDecoderConfig(frameMsg),
+        status: PreparedVideoFrameStatus.Ok,
+        type: isVideoKeyframe(frameMsg) ? "key" : "delta",
+      };
+  }
+}
+
 export async function decodeCompressedVideoToBitmap(
-  frameMsg: CompressedVideo,
+  frameMsg: Pick<CompressedVideo, "timestamp"> | Pick<RosImage, "header">,
+  preparedFrame: PreparedVideoFrame,
   videoPlayer: VideoPlayer,
   firstMessageTime: bigint,
   resizeWidth?: number,
@@ -69,22 +149,29 @@ export async function decodeCompressedVideoToBitmap(
     return await emptyVideoFrame(videoPlayer, resizeWidth);
   }
 
-  // Get the timestamp of this frame as microseconds relative to the first frame
-  const firstTimestampMicros = Number(firstMessageTime / 1000n);
-  const timestampMicros = toMicroSec(frameMsg.timestamp) - firstTimestampMicros;
+  const timestamp = "header" in frameMsg ? frameMsg.header.stamp : frameMsg.timestamp;
+  const timestampMicros = Number((toNanoSec(timestamp) - firstMessageTime) / 1000n);
 
   const videoFrame = await videoPlayer.decode(
-    frameMsg.data,
+    preparedFrame.data,
     timestampMicros,
-    isVideoKeyframe(frameMsg) ? "key" : "delta",
+    preparedFrame.type,
   );
-  if (videoFrame) {
-    const imageBitmap = await self.createImageBitmap(videoFrame, { resizeWidth });
+  try {
+    const frameToRender = videoFrame ?? videoPlayer.lastVideoFrame;
+    if (!frameToRender) {
+      return videoPlayer.lastImageBitmap ?? (await emptyVideoFrame(videoPlayer, resizeWidth));
+    }
+    if (!videoFrame && videoPlayer.lastImageBitmap) {
+      return videoPlayer.lastImageBitmap;
+    }
+    const imageBitmap = await globalThis.createImageBitmap(frameToRender, { resizeWidth });
+    videoPlayer.lastImageBitmap?.close();
     videoPlayer.lastImageBitmap = imageBitmap;
-    videoFrame.close();
     return imageBitmap;
+  } finally {
+    videoFrame?.close();
   }
-  return await emptyVideoFrame(videoPlayer, resizeWidth);
 }
 
 export const IMAGE_DEFAULT_COLOR_MODE_SETTINGS: Required<
@@ -100,10 +187,6 @@ const MIN_MAX_16_BIT = { minValue: 0, maxValue: 65535 };
 
 export type RawImageOptions = ColorModeSettings;
 
-/**
- * See also:
- * https://github.com/ros2/common_interfaces/blob/366eea24ffce6c87f8860cbcd27f4863f46ad822/sensor_msgs/include/sensor_msgs/image_encodings.hpp
- */
 export function decodeRawImage(
   image: RosImage | RawImage,
   options: Partial<RawImageOptions>,
@@ -155,8 +238,6 @@ export function decodeRawImage(
       break;
     case "mono16":
     case "16UC1": {
-      // combine options with defaults. lodash merge makes sure undefined values in options are replaced with defaults
-      // whereas a normal spread would allow undefined values to overwrite defaults
       const settings = _.merge({}, IMAGE_DEFAULT_COLOR_MODE_SETTINGS, MIN_MAX_16_BIT, options);
       if (settings.colorMode === "rgba-fields" || settings.colorMode === "flat") {
         throw Error(`${settings.colorMode} color mode is not supported for mono16 images`);
@@ -186,8 +267,6 @@ export function decodeRawImage(
   }
 }
 
-// Performance sensitive, skip the extra await when returning a blank image
-// eslint-disable-next-line @typescript-eslint/promise-function-async
 export function emptyVideoFrame(
   videoPlayer?: VideoPlayer,
   resizeWidth?: number,

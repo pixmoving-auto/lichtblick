@@ -9,7 +9,7 @@ import * as _ from "lodash-es";
 import * as THREE from "three";
 import { assert } from "ts-essentials";
 
-import { VideoPlayer } from "@lichtblick/den/video";
+import { EncodedVideoFrame, VideoPlayer } from "@lichtblick/den/video";
 import Logger from "@lichtblick/log";
 import { toNanoSec } from "@lichtblick/rostime";
 import { ICameraModel } from "@lichtblick/suite";
@@ -26,11 +26,14 @@ import { RosValue } from "@lichtblick/suite-base/players/types";
 
 import { AnyImage, CompressedVideo } from "./ImageTypes";
 import {
+  VideoCodec,
+  canonicalVideoCodec,
   decodeCompressedImageToBitmap,
   decodeCompressedVideoToBitmap,
   emptyVideoFrame,
-  getVideoDecoderConfig,
+  prepareVideoFrame,
 } from "./decodeImage";
+import { PreparedVideoFrame, PreparedVideoFrameStatus } from "./types";
 import { CameraInfo } from "../../ros";
 import {
   DECODE_IMAGE_ERR_KEY,
@@ -67,7 +70,31 @@ export const IMAGE_RENDERABLE_DEFAULT_SETTINGS: ImageRenderableSettings = {
   contrast: INITIAL_CONTRAST,
 };
 
-const VIDEO_FORMATS = new Set(["h264"]);
+function needsDependencyChain(codec: VideoCodec | undefined): boolean {
+  return codec === VideoCodec.H265;
+}
+
+const VIDEO_TIMESTAMP_JITTER_NS = 5_000_000n;
+const MAX_VIDEO_FRAME_HISTORY = 2000;
+
+type PendingVideoDecode = {
+  image: AnyImage;
+  resizeWidth?: number;
+  onDecoded?: () => void;
+  seq: number;
+};
+
+type PreparedIncomingVideoFrame = {
+  preparedFrame: PreparedVideoFrame;
+  messageTime: bigint;
+  timestampMicros: number;
+};
+
+type VideoFrameHistoryEntry = {
+  frame: CompressedVideo;
+  preparedFrame: PreparedVideoFrame;
+  timestampMicros: number;
+};
 
 export type ImageUserData = BaseUserData & {
   topic: string;
@@ -77,35 +104,36 @@ export type ImageUserData = BaseUserData & {
   cameraModel: ICameraModel | undefined;
   image: AnyImage | undefined;
   texture: THREE.Texture | undefined;
-  // The material should use ShaderMaterial so we can use custom shaders to apply effects like brightness and contrast
   material: THREE.ShaderMaterial | undefined;
   geometry: THREE.PlaneGeometry | undefined;
   mesh: THREE.Mesh | undefined;
 };
 
 export class ImageRenderable extends Renderable<ImageUserData> {
-  // A lazily instantiated player for compressed video
   public videoPlayer: VideoPlayer | undefined;
 
-  // Make sure that everything is build the first time we render
-  // set when camera info or image changes
   #geometryNeedsUpdate = true;
-  // set when geometry or material reference changes
   #meshNeedsUpdate = true;
-  // set when image changes
   #textureNeedsUpdate = true;
-  // set when material or texture changes
   #materialNeedsUpdate = true;
 
   #renderBehindScene: boolean = false;
-
   #isUpdating = false;
-
   #decodedImage?: ImageBitmap | ImageData;
   protected decoder?: WorkerImageDecoder;
   #receivedImageSequenceNumber = 0;
   #displayedImageSequenceNumber = 0;
   #showingErrorImage = false;
+  #cachedVideoDecoderConfig: VideoDecoderConfig | undefined;
+  #videoFirstMessageTime: bigint | undefined;
+  #lastVideoMessageTime: bigint | undefined;
+  #lastQueuedVideoMessageTime: bigint | undefined;
+  #waitingForVideoKeyframe = false;
+  #canReplayVideoGop = false;
+  #isDrainingVideoDecodes = false;
+  #pendingVideoDecode: PendingVideoDecode | undefined;
+  readonly #pendingVideoDecodeQueue: PendingVideoDecode[] = [];
+  #videoFrameHistory: VideoFrameHistoryEntry[] = [];
 
   #disposed = false;
 
@@ -126,17 +154,16 @@ export class ImageRenderable extends Renderable<ImageUserData> {
     this.userData.texture?.dispose();
     this.userData.material?.dispose();
     this.userData.geometry?.dispose();
+    this.videoPlayer?.close();
     this.decoder?.terminate();
+    this.#videoFrameHistory.length = 0;
+    this.#pendingVideoDecodeQueue.length = 0;
+    this.#pendingVideoDecode = undefined;
     super.dispose();
   }
 
   public updateHeaderInfo(): void {
     assert(this.userData.image, "updateHeaderInfo called without image");
-
-    // If there is camera info, the frameId comes from the camera info since the user may have
-    // selected camera info with a different frame than our image frame.
-    //
-    // If there is no camera info, we fall back to the image's frame
     const image = this.userData.image;
     const rawFrameId =
       this.userData.cameraInfo?.header.frame_id ??
@@ -156,7 +183,6 @@ export class ImageRenderable extends Renderable<ImageUserData> {
     this.#meshNeedsUpdate = true;
   }
 
-  // Renderable should only need to care about the model
   public setCameraModel(cameraModel: ICameraModel): void {
     this.#geometryNeedsUpdate ||= this.userData.cameraModel !== cameraModel;
     this.userData.cameraModel = cameraModel;
@@ -165,7 +191,6 @@ export class ImageRenderable extends Renderable<ImageUserData> {
   public setSettings(newSettings: ImageRenderableSettings): void {
     const prevSettings = this.userData.settings;
     if (prevSettings.cameraInfoTopic !== newSettings.cameraInfoTopic) {
-      // clear mesh since it is no longer showing userData accurately
       if (this.userData.mesh != undefined) {
         this.remove(this.userData.mesh);
       }
@@ -196,7 +221,6 @@ export class ImageRenderable extends Renderable<ImageUserData> {
       prevSettings.maxValue !== newSettings.maxValue
     ) {
       this.userData.settings = newSettings;
-      // Decode the current image again, which takes into account the new options
       const image = this.userData.image;
       if (image) {
         this.setImage(image);
@@ -211,38 +235,93 @@ export class ImageRenderable extends Renderable<ImageUserData> {
     this.userData.image = image;
 
     const seq = ++this.#receivedImageSequenceNumber;
-    const decodePromise = this.decodeImage(image, resizeWidth);
+    const codec = "format" in image ? canonicalVideoCodec(image.format) : undefined;
+    if (codec != undefined) {
+      const pendingDecode = { image, resizeWidth, onDecoded, seq };
+      if (needsDependencyChain(codec)) {
+        const videoImage = image as CompressedVideo;
+        const messageTime = toNanoSec(videoImage.timestamp);
+        if (messageTime === this.#lastQueuedVideoMessageTime) {
+          return;
+        }
+        this.#lastQueuedVideoMessageTime = messageTime;
+        this.#pendingVideoDecodeQueue.push(pendingDecode);
+      } else {
+        this.#pendingVideoDecode = pendingDecode;
+      }
+      if (!this.#isDrainingVideoDecodes) {
+        this.#isDrainingVideoDecodes = true;
+        void this.#drainPendingVideoDecodes();
+      }
+      return;
+    }
 
-    decodePromise
-      .then((result) => {
-        if (this.isDisposed()) {
-          return;
-        }
-        // prevent displaying an image older than the one currently displayed
-        if (this.#displayedImageSequenceNumber > seq) {
-          return;
-        }
-        this.#displayedImageSequenceNumber = seq;
-        this.#decodedImage = result;
-        this.#textureNeedsUpdate = true;
-        this.update();
-        this.#showingErrorImage = false;
+    void this.#startDecode(image, seq, resizeWidth, onDecoded);
+  }
 
-        onDecoded?.();
-        this.removeError(DECODE_IMAGE_ERR_KEY);
-        this.renderer.queueAnimationFrame();
-      })
-      .catch((err: unknown) => {
-        log.error(err);
-        if (this.isDisposed()) {
-          return;
+  #hasPendingVideoDecode(): boolean {
+    return this.#pendingVideoDecodeQueue.length > 0 || this.#pendingVideoDecode != undefined;
+  }
+
+  async #drainPendingVideoDecodes(): Promise<void> {
+    try {
+      while (this.#hasPendingVideoDecode()) {
+        const pendingDecode = this.#pendingVideoDecodeQueue.shift() ?? this.#pendingVideoDecode;
+        if (pendingDecode == undefined) {
+          break;
         }
-        // avoid needing to recreate error image if it already shown
-        if (!this.#showingErrorImage) {
-          void this.#setErrorImage(seq, onDecoded);
+        if (pendingDecode === this.#pendingVideoDecode) {
+          this.#pendingVideoDecode = undefined;
         }
-        this.addError(DECODE_IMAGE_ERR_KEY, `Error decoding image: ${(err as Error).message}`);
-      });
+        await this.#startDecode(
+          pendingDecode.image,
+          pendingDecode.seq,
+          pendingDecode.resizeWidth,
+          pendingDecode.onDecoded,
+        );
+      }
+    } finally {
+      this.#isDrainingVideoDecodes = false;
+      if (this.#hasPendingVideoDecode()) {
+        this.#isDrainingVideoDecodes = true;
+        void this.#drainPendingVideoDecodes();
+      }
+    }
+  }
+
+  async #startDecode(
+    image: AnyImage,
+    seq: number,
+    resizeWidth?: number,
+    onDecoded?: () => void,
+  ): Promise<void> {
+    try {
+      const result = await this.decodeImage(image, resizeWidth);
+      if (this.isDisposed()) {
+        return;
+      }
+      if (this.#displayedImageSequenceNumber > seq) {
+        return;
+      }
+      this.#displayedImageSequenceNumber = seq;
+      this.#decodedImage = result;
+      this.#textureNeedsUpdate = true;
+      this.update();
+      this.#showingErrorImage = false;
+
+      onDecoded?.();
+      this.removeError(DECODE_IMAGE_ERR_KEY);
+      this.renderer.queueAnimationFrame();
+    } catch (err) {
+      log.error(err);
+      if (this.isDisposed()) {
+        return;
+      }
+      if (!this.#showingErrorImage) {
+        await this.#setErrorImage(seq, onDecoded);
+      }
+      this.addError(DECODE_IMAGE_ERR_KEY, `Error decoding image: ${(err as Error).message}`);
+    }
   }
 
   async #setErrorImage(seq: number, onDecoded?: () => void): Promise<void> {
@@ -257,9 +336,140 @@ export class ImageRenderable extends Renderable<ImageUserData> {
     this.#textureNeedsUpdate = true;
     this.update();
     this.#showingErrorImage = true;
-    // call ondecoded to display the error image when calibration is None
     onDecoded?.();
     this.renderer.queueAnimationFrame();
+  }
+
+  #prepareIncomingVideoFrame(frameMsg: CompressedVideo): PreparedIncomingVideoFrame {
+    const messageTime = toNanoSec(frameMsg.timestamp);
+    if (
+      this.#lastVideoMessageTime != undefined &&
+      messageTime < this.#lastVideoMessageTime &&
+      this.#lastVideoMessageTime - messageTime > VIDEO_TIMESTAMP_JITTER_NS
+    ) {
+      this.videoPlayer?.resetForSeek();
+      this.#waitingForVideoKeyframe = true;
+      this.#canReplayVideoGop = true;
+      this.#lastQueuedVideoMessageTime = messageTime;
+      this.#pendingVideoDecodeQueue.length = 0;
+      if (this.#videoFirstMessageTime != undefined && this.#videoFrameHistory.length > 0) {
+        const seekTargetMicros = Number((messageTime - this.#videoFirstMessageTime) / 1000n);
+        let writeIndex = 0;
+        for (const entry of this.#videoFrameHistory) {
+          if (entry.timestampMicros <= seekTargetMicros) {
+            this.#videoFrameHistory[writeIndex++] = entry;
+          }
+        }
+        this.#videoFrameHistory.length = writeIndex;
+      }
+    }
+    this.#lastVideoMessageTime = messageTime;
+    this.#videoFirstMessageTime ??= messageTime;
+
+    const preparedFrame = prepareVideoFrame(frameMsg);
+
+    if (preparedFrame.decoderConfig != undefined) {
+      this.#cachedVideoDecoderConfig = preparedFrame.decoderConfig;
+    }
+    const timestampMicros = Number((messageTime - this.#videoFirstMessageTime) / 1000n);
+    this.#rememberVideoFrame(frameMsg, preparedFrame, timestampMicros);
+
+    return { preparedFrame, messageTime, timestampMicros };
+  }
+
+  #rememberVideoFrame(
+    frame: CompressedVideo,
+    preparedFrame: PreparedVideoFrame,
+    timestampMicros: number,
+  ): void {
+    if (!needsDependencyChain(canonicalVideoCodec(frame.format))) {
+      return;
+    }
+    const historyPreparedFrame: PreparedVideoFrame = {
+      ...preparedFrame,
+      data: preparedFrame.data.slice(),
+    };
+    const existingIndex = this.#videoFrameHistory.findIndex(
+      (entry) => entry.timestampMicros === timestampMicros,
+    );
+    if (existingIndex >= 0) {
+      this.#videoFrameHistory[existingIndex] = {
+        frame,
+        preparedFrame: historyPreparedFrame,
+        timestampMicros,
+      };
+      return;
+    }
+    this.#videoFrameHistory.push({ frame, preparedFrame: historyPreparedFrame, timestampMicros });
+    if (this.#videoFrameHistory.length > MAX_VIDEO_FRAME_HISTORY) {
+      this.#videoFrameHistory.splice(0, this.#videoFrameHistory.length - MAX_VIDEO_FRAME_HISTORY);
+    }
+  }
+
+  #gopForTargetFrame(targetTimestampMicros: number): VideoFrameHistoryEntry[] | undefined {
+    const targetIndex = this.#videoFrameHistory.findIndex(
+      (entry) => entry.timestampMicros === targetTimestampMicros,
+    );
+    if (targetIndex < 0) {
+      return undefined;
+    }
+    for (let index = targetIndex; index >= 0; index--) {
+      const entry = this.#videoFrameHistory[index];
+      if (entry?.preparedFrame.type === "key") {
+        return this.#videoFrameHistory.slice(index, targetIndex + 1);
+      }
+    }
+    return undefined;
+  }
+
+  protected handleVideoPlayerError(err: Error): void {
+    this.#waitingForVideoKeyframe = true;
+    this.#canReplayVideoGop = false;
+    this.videoPlayer?.resetForSeek();
+    this.#videoFrameHistory.length = 0;
+    log.error(err);
+    this.addError(DECODE_IMAGE_ERR_KEY, `Error decoding video: ${err.message}`);
+  }
+
+  async #decodeVideoGopToTarget(
+    targetFrame: CompressedVideo,
+    resizeWidth?: number,
+  ): Promise<ImageBitmap | undefined> {
+    if (!this.videoPlayer || this.#videoFirstMessageTime == undefined) {
+      return undefined;
+    }
+    const targetMessageTime = toNanoSec(targetFrame.timestamp);
+    const targetTimestampMicros = Number((targetMessageTime - this.#videoFirstMessageTime) / 1000n);
+    const gop = this.#gopForTargetFrame(targetTimestampMicros);
+    if (gop == undefined || gop.length === 0) {
+      return undefined;
+    }
+    const decoderConfig = gop[0]?.preparedFrame.decoderConfig ?? this.#cachedVideoDecoderConfig;
+    if (decoderConfig == undefined) {
+      return undefined;
+    }
+
+    this.videoPlayer.resetForSeek();
+    await this.videoPlayer.init(decoderConfig);
+    const result = await this.videoPlayer.decodeFrames(
+      gop.map(
+        (entry): EncodedVideoFrame => ({
+          data: entry.preparedFrame.data.slice(),
+          timestampMicros: entry.timestampMicros,
+          type: entry.preparedFrame.type,
+        }),
+      ),
+    );
+    if (result.type !== "target") {
+      return undefined;
+    }
+
+    const imageBitmap = await globalThis.createImageBitmap(result.frame, { resizeWidth });
+    this.videoPlayer.lastImageBitmap = imageBitmap;
+    result.frame.close();
+    this.#waitingForVideoKeyframe = false;
+    this.#canReplayVideoGop = false;
+    return imageBitmap;
   }
 
   protected async decodeImage(
@@ -267,7 +477,7 @@ export class ImageRenderable extends Renderable<ImageUserData> {
     resizeWidth?: number,
   ): Promise<ImageBitmap | ImageData> {
     if ("format" in image) {
-      if (!VIDEO_FORMATS.has(image.format)) {
+      if (canonicalVideoCodec(image.format) == undefined) {
         return await decodeCompressedImageToBitmap(image, resizeWidth);
       } else {
         const frameMsg = image as CompressedVideo;
@@ -275,43 +485,62 @@ export class ImageRenderable extends Renderable<ImageUserData> {
         if (frameMsg.data.byteLength === 0) {
           const error = "Empty video frame";
           log.error(error);
-          // show last frame instead of error image if available
           if (this.videoPlayer?.lastImageBitmap) {
             return this.videoPlayer.lastImageBitmap;
           }
-          // show black image instead of error image
           return await emptyVideoFrame(this.videoPlayer, resizeWidth);
         }
 
         if (!this.videoPlayer) {
+          if (!VideoPlayer.IsSupported()) {
+            throw new Error("WebCodecs VideoDecoder is not available in this browser");
+          }
           this.videoPlayer = new VideoPlayer();
           this.videoPlayer.on("error", (err) => {
-            log.error(err);
-            this.addError(DECODE_IMAGE_ERR_KEY, `Error decoding video: ${err.message}`);
+            this.handleVideoPlayerError(err);
           });
           this.videoPlayer.on("warn", (msg) => {
             log.warn(msg);
           });
         }
         const videoPlayer = this.videoPlayer;
+        const { preparedFrame } = this.#prepareIncomingVideoFrame(frameMsg);
 
-        // Initialize the video player if needed
-        if (!videoPlayer.isInitialized()) {
-          const decoderConfig = getVideoDecoderConfig(frameMsg);
+        if (preparedFrame.status === PreparedVideoFrameStatus.UnsupportedBFrame) {
+          return videoPlayer.lastImageBitmap ?? (await emptyVideoFrame(videoPlayer, resizeWidth));
+        }
+        if (this.#waitingForVideoKeyframe && preparedFrame.type !== "key") {
+          const replayBitmap = this.#canReplayVideoGop
+            ? await this.#decodeVideoGopToTarget(frameMsg, resizeWidth)
+            : undefined;
+          return replayBitmap ?? (await emptyVideoFrame(videoPlayer, resizeWidth));
+        }
+
+        if (!videoPlayer.isInitialized() || this.#waitingForVideoKeyframe) {
+          const decoderConfig = preparedFrame.decoderConfig ?? this.#cachedVideoDecoderConfig;
           if (decoderConfig != undefined) {
+            if (preparedFrame.type !== "key") {
+              const replayBitmap = this.#canReplayVideoGop
+                ? await this.#decodeVideoGopToTarget(frameMsg, resizeWidth)
+                : undefined;
+              return replayBitmap ?? (await emptyVideoFrame(videoPlayer, resizeWidth));
+            }
             await videoPlayer.init(decoderConfig);
+            this.#waitingForVideoKeyframe = false;
+            this.#canReplayVideoGop = false;
           } else {
-            // Raise error so the caller can catch it
-            throw new Error("Waiting for keyframe");
+            const detail = preparedFrame.diagnostics ?? "no decoder configuration available";
+            throw new Error(`Waiting for keyframe (${detail})`);
           }
         }
 
-        assert(this.userData.firstMessageTime != undefined, "firstMessageTime must be set");
+        assert(this.#videoFirstMessageTime != undefined, "firstMessageTime must be set");
 
         return await decodeCompressedVideoToBitmap(
           frameMsg,
+          preparedFrame,
           videoPlayer,
-          this.userData.firstMessageTime,
+          this.#videoFirstMessageTime,
           resizeWidth,
         );
       }
@@ -358,7 +587,6 @@ export class ImageRenderable extends Renderable<ImageUserData> {
 
   #rebuildGeometry() {
     assert(this.userData.cameraModel, "Camera model must be set before geometry can be updated");
-    // Dispose of the current geometry if the settings have changed
     this.userData.geometry?.dispose();
     this.userData.geometry = undefined;
     const geometry = createGeometry(this.userData.cameraModel, this.userData.settings);
@@ -372,17 +600,14 @@ export class ImageRenderable extends Renderable<ImageUserData> {
       "Decoded image must be set before texture can be updated or created",
     );
     const decodedImage = this.#decodedImage;
-    // Create or update the bitmap texture
     if (decodedImage instanceof ImageBitmap) {
       const canvasTexture = this.userData.texture;
       if (
         canvasTexture == undefined ||
-        // instanceof check allows us to switch from a raw image (DataTexture) to a compressed image (CanvasTexture)
         !(canvasTexture instanceof THREE.CanvasTexture) ||
         !bitmapDimensionsEqual(decodedImage, canvasTexture.image as ImageBitmap | undefined)
       ) {
         if (canvasTexture?.image instanceof ImageBitmap) {
-          // don't close the image if it is the error image
           canvasTexture.image.close();
         }
         canvasTexture?.dispose();
@@ -395,7 +620,6 @@ export class ImageRenderable extends Renderable<ImageUserData> {
       let dataTexture = this.userData.texture;
       if (
         dataTexture == undefined ||
-        // instanceof check allows us to switch from a compressed image (CanvasTexture) to a raw image (DataTexture)
         !(dataTexture instanceof THREE.DataTexture) ||
         dataTexture.image.width !== decodedImage.width ||
         dataTexture.image.height !== decodedImage.height
@@ -492,7 +716,6 @@ export class ImageRenderable extends Renderable<ImageUserData> {
     if (this.isDisposed()) {
       return;
     }
-    // must account for if the renderable is part of `ImageMode` or `Images` scene extension
     this.renderer.settings.errors.add(IMAGE_TOPIC_PATH, key, message);
     this.renderer.settings.errors.addToTopic(this.userData.topic, key, message);
   }
@@ -517,7 +740,6 @@ function createCanvasTexture(bitmap: ImageBitmap): THREE.CanvasTexture {
     THREE.UnsignedByteType,
   );
   texture.generateMipmaps = false;
-  // Color space needs to be set to LinearSRGBColorSpace for correct color rendering on custom Shader
   texture.colorSpace = THREE.LinearSRGBColorSpace;
   return texture;
 }
@@ -535,10 +757,9 @@ function createDataTexture(imageData: ImageData): THREE.DataTexture {
     THREE.NearestFilter,
     THREE.LinearFilter,
     1,
-    // Color space needs to be set to LinearSRGBColorSpace for correct color rendering on custom Shader
     THREE.LinearSRGBColorSpace,
   );
-  dataTexture.needsUpdate = true; // ensure initial image data is displayed
+  dataTexture.needsUpdate = true;
   return dataTexture;
 }
 
@@ -560,13 +781,7 @@ function createGeometry(
   const segmentWidth = width / WIDTH_SEGMENTS;
   const segmentHeight = height / HEIGHT_SEGMENTS;
 
-  // Use a slight offset to avoid z-fighting with the CameraInfo wireframe
   const EPS = 1e-3;
-
-  // Rebuild the position buffer for the plane by iterating through the grid and
-  // projecting each pixel space x/y coordinate into a 3D ray and casting out by
-  // the user-configured distance setting. UV coordinates are rebuilt so the
-  // image is not vertically flipped
   const pixel = { x: 0, y: 0 };
   const p = { x: 0, y: 0, z: 0 };
   const vertices = new Float32Array(size * 3);
@@ -610,12 +825,10 @@ async function getErrorImage(width: number, height: number): Promise<ImageBitmap
   canvas.width = width;
   canvas.height = height;
 
-  // Draw outline
   ctx.strokeStyle = "red";
   ctx.lineWidth = 2;
   ctx.strokeRect(0, 0, width, height);
 
-  // Draw X
   ctx.strokeStyle = "red";
   ctx.lineWidth = 2;
   ctx.beginPath();
@@ -625,7 +838,6 @@ async function getErrorImage(width: number, height: number): Promise<ImageBitmap
   ctx.lineTo(0, height);
   ctx.stroke();
 
-  // Get the updated image data
   const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
   const bitmap = await createImageBitmap(imageData, { resizeWidth: width });
 
