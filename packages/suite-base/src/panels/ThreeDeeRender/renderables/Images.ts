@@ -23,12 +23,14 @@ import {
   ImageUserData,
 } from "./Images/ImageRenderable";
 import { ALL_CAMERA_INFO_SCHEMAS, AnyImage, CompressedVideo } from "./Images/ImageTypes";
+import { isKnownVideoFormat } from "./Images/decodeImage";
 import { filterCompressedVideoQueue } from "./Images/filterCompressedVideoQueue";
 import {
   normalizeCompressedImage,
   normalizeCompressedVideo,
   normalizeRawImage,
   normalizeRosCompressedImage,
+  normalizeRosCompressedVideo,
   normalizeRosImage,
 } from "./Images/imageNormalizers";
 import { getTopicMatchPrefix, sortPrefixMatchesToFront } from "./Images/topicPrefixMatching";
@@ -307,6 +309,11 @@ export class Images extends SceneExtension<ImageRenderable> {
   };
 
   #handleRosCompressedImage = (messageEvent: PartialMessageEvent<RosCompressedImage>): void => {
+    const format = messageEvent.message.format?.toLowerCase() ?? "";
+    if (isKnownVideoFormat(format)) {
+      this.handleImage(messageEvent, normalizeRosCompressedVideo(messageEvent.message));
+      return;
+    }
     this.handleImage(messageEvent, normalizeRosCompressedImage(messageEvent.message));
   };
 
