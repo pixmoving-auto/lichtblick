@@ -237,6 +237,7 @@ export class ImageMode
         subscription: {
           handler: this.messageHandler.handleRosRawImage,
           shouldSubscribe: this.imageShouldSubscribe,
+          disableSampling: true,
           filterQueue: this.#filterMessageQueue.bind(this),
         },
       },
@@ -246,6 +247,7 @@ export class ImageMode
         subscription: {
           handler: this.messageHandler.handleRosCompressedImage,
           shouldSubscribe: this.imageShouldSubscribe,
+          disableSampling: true,
           filterQueue: this.#filterCompressedVideoMessageQueue.bind(this),
         },
       },
@@ -255,6 +257,7 @@ export class ImageMode
         subscription: {
           handler: this.messageHandler.handleRawImage,
           shouldSubscribe: this.imageShouldSubscribe,
+          disableSampling: true,
           filterQueue: this.#filterMessageQueue.bind(this),
         },
       },
@@ -264,6 +267,7 @@ export class ImageMode
         subscription: {
           handler: this.messageHandler.handleCompressedImage,
           shouldSubscribe: this.imageShouldSubscribe,
+          disableSampling: true,
           filterQueue: this.#filterMessageQueue.bind(this),
         },
       },
@@ -273,6 +277,7 @@ export class ImageMode
         subscription: {
           handler: this.messageHandler.handleCompressedVideo,
           shouldSubscribe: this.imageShouldSubscribe,
+          disableSampling: true,
           filterQueue: this.#filterCompressedVideoMessageQueue.bind(this),
         },
       },
@@ -298,6 +303,7 @@ export class ImageMode
   }
 
   public override dispose(): void {
+    this.renderer.setSynchronizedImageMessageTime(undefined);
     this.renderer.settings.errors.off("update", this.#handleErrorChange);
     this.renderer.settings.errors.off("clear", this.#handleErrorChange);
     this.renderer.settings.errors.off("remove", this.#handleErrorChange);
@@ -308,6 +314,7 @@ export class ImageMode
   }
 
   public override removeAllRenderables(): void {
+    this.renderer.setSynchronizedImageMessageTime(undefined);
     // To avoid flickering while seeking or changing subscriptions, we avoid clearing the
     // ImageRenderable for a short timeout. When a new image message arrives, we cancel the timeout,
     // so the old image will continue displaying until the new one has been decoded.
@@ -642,9 +649,14 @@ export class ImageMode
       this.#removeImageRenderable();
       if (config.synchronize) {
         this.#annotations.removeAllRenderables();
+      } else {
+        this.renderer.setSynchronizedImageMessageTime(undefined);
       }
     }
     this.messageHandler.setConfig(config);
+    if (config.synchronize === true && this.imageRenderable) {
+      this.renderer.setSynchronizedImageMessageTime(this.imageRenderable.userData.messageTime);
+    }
 
     this.#updateViewAndRenderables();
 
@@ -694,6 +706,7 @@ export class ImageMode
     oldState: MessageRenderState | undefined,
   ): void => {
     if (newState.missingAnnotationTopics) {
+      this.renderer.setSynchronizedImageMessageTime(undefined);
       this.#removeImageRenderable();
     }
     if (newState.image != undefined && newState.image.message !== oldState?.image?.message) {
@@ -715,6 +728,7 @@ export class ImageMode
   #handleImageChange = (messageEvent: PartialMessageEvent<AnyImage>, image: AnyImage): void => {
     const topic = messageEvent.topic;
     const receiveTime = toNanoSec(messageEvent.receiveTime);
+    const messageTime = toNanoSec("header" in image ? image.header.stamp : image.timestamp);
     const frameId = "header" in image ? image.header.frame_id : image.frame_id;
 
     if (this.#removeImageTimeout != undefined) {
@@ -723,6 +737,9 @@ export class ImageMode
     }
 
     const renderable = this.#getImageRenderable(topic, receiveTime, image, frameId);
+    this.renderer.setSynchronizedImageMessageTime(
+      this.getImageModeSettings().synchronize === true ? messageTime : undefined,
+    );
 
     if (this.#cameraModel) {
       renderable.userData.cameraInfo = this.#cameraModel.info;
@@ -785,6 +802,8 @@ export class ImageMode
 
     const userSettings: ImageRenderableSettings = {
       ...IMAGE_RENDERABLE_DEFAULT_SETTINGS,
+      frameLocked:
+        config.synchronize === true ? false : IMAGE_RENDERABLE_DEFAULT_SETTINGS.frameLocked,
       colorMode: config.colorMode,
       gradient: config.gradient as [string, string],
       colorMap: config.colorMap,

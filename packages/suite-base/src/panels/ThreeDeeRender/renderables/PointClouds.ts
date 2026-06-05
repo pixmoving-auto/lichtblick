@@ -115,6 +115,16 @@ type PointCloudUserData = BaseUserData & {
   originalMessage: Record<string, RosValue> | undefined;
 };
 
+export type SyncPointCloudEntry = {
+  receiveTime: bigint;
+  messageTime: bigint;
+  pointCloud: PointCloud | PointCloud2;
+  originalMessage: RosObject | undefined;
+};
+
+const MAX_SYNC_POINT_CLOUD_HISTORY = 200;
+const MAX_SYNC_POINT_CLOUD_DELTA_NS = 100_000_000n;
+
 class PointCloudRenderable extends PointsRenderable<PointCloudUserData> {
   public override details(): Record<string, RosValue> {
     return this.userData.originalMessage ?? {};
@@ -144,9 +154,18 @@ export class PointCloudHistoryRenderable extends Renderable<PointCloudHistoryUse
   public override pickable = false; // Picking happens on child renderables
   #pointsHistory: RenderObjectHistory<PointCloudRenderable>;
   #stixelsHistory: RenderObjectHistory<StixelsRenderable>;
+  readonly #syncHistory: SyncPointCloudEntry[];
 
   public constructor(topic: string, renderer: IRenderer, userData: PointCloudHistoryUserData) {
     super(topic, renderer, userData);
+    this.#syncHistory = [
+      {
+        receiveTime: userData.receiveTime,
+        messageTime: userData.messageTime,
+        pointCloud: userData.latestPointCloud,
+        originalMessage: userData.latestOriginalMessage,
+      },
+    ];
 
     const isDecay = userData.settings.decayTime > 0;
     const geometry = createGeometry(
@@ -222,6 +241,7 @@ export class PointCloudHistoryRenderable extends Renderable<PointCloudHistoryUse
     this.userData.stixelMaterial.dispose();
     this.#pointsHistory.dispose();
     this.#stixelsHistory.dispose();
+    this.#syncHistory.length = 0;
     super.dispose();
   }
 
@@ -231,8 +251,22 @@ export class PointCloudHistoryRenderable extends Renderable<PointCloudHistoryUse
     originalMessage: RosObject | undefined,
     settings: LayerSettingsPointClouds,
     receiveTime: bigint,
+    rememberForSync: boolean = true,
   ): void {
     const messageTime = toNanoSec(getTimestamp(pointCloud));
+    if (rememberForSync) {
+      this.#rememberSyncEntry({ receiveTime, messageTime, pointCloud, originalMessage });
+    }
+    this.#applyPointCloud(pointCloud, originalMessage, settings, receiveTime, messageTime);
+  }
+
+  #applyPointCloud(
+    pointCloud: PointCloud | PointCloud2,
+    originalMessage: RosObject | undefined,
+    settings: LayerSettingsPointClouds,
+    receiveTime: bigint,
+    messageTime: bigint,
+  ): void {
     this.userData.receiveTime = receiveTime;
     this.userData.messageTime = messageTime;
     this.userData.frameId = this.renderer.normalizeFrameId(getFrameId(pointCloud));
@@ -335,6 +369,31 @@ export class PointCloudHistoryRenderable extends Renderable<PointCloudHistoryUse
   }
 
   public startFrame(currentTime: bigint, renderFrameId: string, fixedFrameId: string): void {
+    const syncTime =
+      this.renderer.interfaceMode === "image"
+        ? this.renderer.getSynchronizedImageMessageTime()
+        : undefined;
+    const syncedEntry =
+      syncTime == undefined
+        ? undefined
+        : findNearestPointCloudSyncEntry(
+            this.#syncHistory,
+            syncTime,
+            MAX_SYNC_POINT_CLOUD_DELTA_NS,
+          );
+    if (
+      syncedEntry &&
+      (syncedEntry.messageTime !== this.userData.messageTime ||
+        syncedEntry.receiveTime !== this.userData.receiveTime)
+    ) {
+      this.updatePointCloud(
+        syncedEntry.pointCloud,
+        syncedEntry.originalMessage,
+        this.userData.settings,
+        syncedEntry.receiveTime,
+        false,
+      );
+    }
     this.#pointsHistory.updateHistoryFromCurrentTime(currentTime);
     this.#pointsHistory.updatePoses(currentTime, renderFrameId, fixedFrameId);
     if (this.userData.settings.stixelsEnabled) {
@@ -398,6 +457,18 @@ export class PointCloudHistoryRenderable extends Renderable<PointCloudHistoryUse
       );
       stixelsHistory.addHistoryEntry({ receiveTime, messageTime, renderable: stixels });
       this.add(stixels);
+    }
+  }
+
+  #rememberSyncEntry(entry: SyncPointCloudEntry): void {
+    const latest = this.#syncHistory.at(-1);
+    if (latest && latest.messageTime === entry.messageTime && latest.receiveTime === entry.receiveTime) {
+      this.#syncHistory[this.#syncHistory.length - 1] = entry;
+      return;
+    }
+    this.#syncHistory.push(entry);
+    if (this.#syncHistory.length > MAX_SYNC_POINT_CLOUD_HISTORY) {
+      this.#syncHistory.splice(0, this.#syncHistory.length - MAX_SYNC_POINT_CLOUD_HISTORY);
     }
   }
 
@@ -734,6 +805,7 @@ export class PointClouds extends SceneExtension<PointCloudHistoryRenderable> {
         schemaNames: ROS_POINTCLOUD_DATATYPES,
         subscription: {
           handler: this.#handleRosPointCloud,
+          disableSampling: true,
           filterQueue: this.#processMessageQueue.bind(this),
         },
       },
@@ -742,6 +814,7 @@ export class PointClouds extends SceneExtension<PointCloudHistoryRenderable> {
         schemaNames: FOXGLOVE_POINTCLOUD_DATATYPES,
         subscription: {
           handler: this.#handleFoxglovePointCloud,
+          disableSampling: true,
           filterQueue: this.#processMessageQueue.bind(this),
         },
       },
@@ -759,6 +832,10 @@ export class PointClouds extends SceneExtension<PointCloudHistoryRenderable> {
       const userSettings = this.renderer.config.topics[topic] as
         | Partial<LayerSettingsPointClouds>
         | undefined;
+      if (this.renderer.interfaceMode === "image" && this.renderer.config.imageMode.synchronize) {
+        finalQueue.push(...topicMsgs);
+        continue;
+      }
       // if the topic has a decaytime add all messages to queue for topic
       if ((userSettings?.decayTime ?? DEFAULT_SETTINGS.decayTime) > 0) {
         finalQueue.push(...topicMsgs);
@@ -1061,6 +1138,36 @@ function getStride(pointCloud: PointCloud | PointCloud2): number {
 function getPose(pointCloud: PointCloud | PointCloud2): Pose {
   const maybeFoxglove = pointCloud as Partial<PointCloud>;
   return maybeFoxglove.pose ?? makePose();
+}
+
+export function findNearestPointCloudSyncEntry(
+  history: readonly SyncPointCloudEntry[],
+  targetTime: bigint,
+  maxDeltaNs: bigint,
+): SyncPointCloudEntry | undefined {
+  let bestEntry: SyncPointCloudEntry | undefined;
+  let bestDelta = maxDeltaNs + 1n;
+
+  for (let index = history.length - 1; index >= 0; index--) {
+    const entry = history[index]!;
+    const delta =
+      entry.messageTime >= targetTime
+        ? entry.messageTime - targetTime
+        : targetTime - entry.messageTime;
+    if (delta > maxDeltaNs) {
+      continue;
+    }
+    if (
+      bestEntry == undefined ||
+      delta < bestDelta ||
+      (delta === bestDelta && entry.messageTime <= targetTime)
+    ) {
+      bestEntry = entry;
+      bestDelta = delta;
+    }
+  }
+
+  return bestEntry;
 }
 
 export function createStixelMaterial(settings: LayerSettingsPointClouds): THREE.LineBasicMaterial {

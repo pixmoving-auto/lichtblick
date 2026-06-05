@@ -192,6 +192,8 @@ export type RendererConfig = {
 export type RendererSubscription<T = unknown> = {
   /** Preload the full history of topic messages as a best effort */
   preload?: boolean;
+  /** Disable latest-per-render-tick sampling when higher fidelity message timing is required. */
+  disableSampling?: boolean;
   /**
    * By default, topic subscriptions are only created when the topic visibility
    * has been toggled on by the user in the settings sidebar. Override this
@@ -281,6 +283,9 @@ export interface IRenderer extends EventEmitter<RendererEvents> {
   transformTree: TransformTree;
   coordinateFrameList: SelectEntry[];
   currentTime: bigint;
+  /** Image message time to use as the render-time clock for synchronized image overlays. */
+  getSynchronizedImageMessageTime(): bigint | undefined;
+  setSynchronizedImageMessageTime(time: bigint | undefined): void;
   /** Coordinate frame that transforms are applied through to the follow frame. Should be unchanging. */
   fixedFrameId: string | undefined;
   /**

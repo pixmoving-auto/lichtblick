@@ -234,6 +234,7 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
 
   public coordinateFrameList: SelectEntry[] = [];
   public currentTime = 0n;
+  #synchronizedImageMessageTime: bigint | undefined;
   public fixedFrameId: string | undefined;
   public followFrameId: string | undefined;
 
@@ -1301,6 +1302,14 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
     this.followFrameId = frameId;
   }
 
+  public getSynchronizedImageMessageTime(): bigint | undefined {
+    return this.#synchronizedImageMessageTime;
+  }
+
+  public setSynchronizedImageMessageTime(time: bigint | undefined): void {
+    this.#synchronizedImageMessageTime = time;
+  }
+
   public async fetchAsset(
     uri: string,
     options?: { signal?: AbortSignal; baseUrl?: string },
@@ -1312,12 +1321,13 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
     this.#rendering = true;
     this.currentTime = currentTime;
     this.#handleSubscriptionQueues();
+    const renderTime = this.#synchronizedImageMessageTime ?? currentTime;
     this.#updateFrameErrors();
     this.#updateFixedFrameId();
     this.#updateResolution();
 
     this.gl.clear();
-    this.emit("startFrame", currentTime, this);
+    this.emit("startFrame", renderTime, this);
 
     const camera = this.cameraHandler.getActiveCamera();
     camera.layers.set(LAYER_DEFAULT);
@@ -1330,7 +1340,7 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
     const fixedFrameId = this.fixedFrameId ?? CoordinateFrame.FALLBACK_FRAME_ID;
 
     for (const sceneExtension of this.sceneExtensions.values()) {
-      sceneExtension.startFrame(currentTime, renderFrameId, fixedFrameId);
+      sceneExtension.startFrame(renderTime, renderFrameId, fixedFrameId);
     }
 
     this.gl.render(this.#scene, camera);
@@ -1342,7 +1352,7 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
       this.gl.render(this.#scene, camera);
     }
 
-    this.emit("endFrame", currentTime, this);
+    this.emit("endFrame", renderTime, this);
 
     this.gl.info.reset();
   };

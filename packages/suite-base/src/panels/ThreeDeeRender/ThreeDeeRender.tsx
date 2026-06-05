@@ -713,7 +713,10 @@ export function ThreeDeeRender(props: Readonly<ThreeDeeRenderProps>): React.JSX.
       }
       if (shouldSubscribe) {
         const sampling =
-          rendererSubscription.preload === true
+          rendererSubscription.preload === true ||
+          (interfaceMode === "image" &&
+            config.imageMode.synchronize === true &&
+            rendererSubscription.disableSampling === true)
             ? undefined
             : { mode: "latest-per-render-tick" as const };
         newSubscriptions.push({
@@ -749,6 +752,7 @@ export function ThreeDeeRender(props: Readonly<ThreeDeeRenderProps>): React.JSX.
     // shouldSubscribe values will be re-evaluated
     config.imageMode.calibrationTopic,
     config.imageMode.imageTopic,
+    config.imageMode.synchronize,
     schemaSubscriptions,
     topicSubscriptions,
     config.imageMode.annotations,

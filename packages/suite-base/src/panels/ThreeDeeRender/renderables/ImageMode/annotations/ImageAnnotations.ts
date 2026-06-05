@@ -104,6 +104,7 @@ export class ImageAnnotations extends THREE.Object3D {
         schemaNames: ALL_SUPPORTED_ANNOTATION_SCHEMAS,
         subscription: {
           handler: this.#context.messageHandler.handleAnnotations,
+          disableSampling: true,
           filterQueue: this.#filterMessageQueue.bind(this),
         },
       },
