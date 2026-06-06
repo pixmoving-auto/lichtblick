@@ -33,12 +33,8 @@ import {
   POSE_ARRAY_DATATYPES,
   ColorRGBA,
   NAV_PATH_DATATYPES,
-  AUTOWARE_PATH_DATATYPES,
-  AUTOWARE_TRAJECTORY_DATATYPES,
   Marker,
   NavPath,
-  AutowarePath,
-  AutowareTrajectory,
   MarkerType,
   MarkerAction,
 } from "../ros";
@@ -172,19 +168,6 @@ export class PoseArrays extends SceneExtension<PoseArrayRenderable> {
         schemaNames: NAV_PATH_DATATYPES,
         subscription: { handler: this.#handleNavPath, filterQueue: onlyLastByTopicMessage },
       },
-      {
-        type: "schema",
-        schemaNames: AUTOWARE_PATH_DATATYPES,
-        subscription: { handler: this.#handleAutowarePath, filterQueue: onlyLastByTopicMessage },
-      },
-      {
-        type: "schema",
-        schemaNames: AUTOWARE_TRAJECTORY_DATATYPES,
-        subscription: {
-          handler: this.#handleAutowareTrajectory,
-          filterQueue: onlyLastByTopicMessage,
-        },
-      },
     ];
   }
 
@@ -197,8 +180,6 @@ export class PoseArrays extends SceneExtension<PoseArrayRenderable> {
         !(
           topicIsConvertibleToSchema(topic, POSE_ARRAY_DATATYPES) ||
           topicIsConvertibleToSchema(topic, NAV_PATH_DATATYPES) ||
-          topicIsConvertibleToSchema(topic, AUTOWARE_PATH_DATATYPES) ||
-          topicIsConvertibleToSchema(topic, AUTOWARE_TRAJECTORY_DATATYPES) ||
           topicIsConvertibleToSchema(topic, POSES_IN_FRAME_DATATYPES)
         )
       ) {
@@ -247,12 +228,7 @@ export class PoseArrays extends SceneExtension<PoseArrayRenderable> {
         path: ["topics", topic.name],
         node: {
           label: topic.name,
-          icon:
-            topicIsConvertibleToSchema(topic, NAV_PATH_DATATYPES) ||
-            topicIsConvertibleToSchema(topic, AUTOWARE_PATH_DATATYPES) ||
-            topicIsConvertibleToSchema(topic, AUTOWARE_TRAJECTORY_DATATYPES)
-              ? "Timeline"
-              : "Flag",
+          icon: topicIsConvertibleToSchema(topic, NAV_PATH_DATATYPES) ? "Timeline" : "Flag",
           fields,
           visible: config.visible ?? DEFAULT_SETTINGS.visible,
           handler,
@@ -300,18 +276,6 @@ export class PoseArrays extends SceneExtension<PoseArrayRenderable> {
     }
 
     const poseArrayMessage = normalizeNavPathToPoseArray(messageEvent.message);
-    const receiveTime = toNanoSec(messageEvent.receiveTime);
-    this.#addPoseArray(messageEvent.topic, poseArrayMessage, messageEvent.message, receiveTime);
-  };
-
-  #handleAutowarePath = (messageEvent: PartialMessageEvent<AutowarePath>): void => {
-    const poseArrayMessage = normalizeAutowarePathToPoseArray(messageEvent.message);
-    const receiveTime = toNanoSec(messageEvent.receiveTime);
-    this.#addPoseArray(messageEvent.topic, poseArrayMessage, messageEvent.message, receiveTime);
-  };
-
-  #handleAutowareTrajectory = (messageEvent: PartialMessageEvent<AutowareTrajectory>): void => {
-    const poseArrayMessage = normalizeAutowareTrajectoryToPoseArray(messageEvent.message);
     const receiveTime = toNanoSec(messageEvent.receiveTime);
     this.#addPoseArray(messageEvent.topic, poseArrayMessage, messageEvent.message, receiveTime);
   };
@@ -533,12 +497,7 @@ export class PoseArrays extends SceneExtension<PoseArrayRenderable> {
 }
 
 function getDefaultType(topic: Topic | undefined): DisplayType {
-  return topic != undefined &&
-    (NAV_PATH_DATATYPES.has(topic.schemaName) ||
-      AUTOWARE_PATH_DATATYPES.has(topic.schemaName) ||
-      AUTOWARE_TRAJECTORY_DATATYPES.has(topic.schemaName))
-    ? "line"
-    : DEFAULT_TYPE;
+  return topic != undefined && NAV_PATH_DATATYPES.has(topic.schemaName) ? "line" : DEFAULT_TYPE;
 }
 
 function setObjectPose(object: THREE.Object3D, pose: Pose): void {
@@ -591,22 +550,6 @@ function normalizeNavPathToPoseArray(navPath: PartialMessage<NavPath>): PoseArra
   return {
     header: normalizeHeader(navPath.header),
     poses: navPath.poses?.map((p) => normalizePose(p?.pose)) ?? [],
-  };
-}
-
-function normalizeAutowarePathToPoseArray(path: PartialMessage<AutowarePath>): PoseArray {
-  return {
-    header: normalizeHeader(path.header),
-    poses: path.points?.map((p) => normalizePose(p?.pose)) ?? [],
-  };
-}
-
-function normalizeAutowareTrajectoryToPoseArray(
-  trajectory: PartialMessage<AutowareTrajectory>,
-): PoseArray {
-  return {
-    header: normalizeHeader(trajectory.header),
-    poses: trajectory.points?.map((p) => normalizePose(p?.pose)) ?? [],
   };
 }
 

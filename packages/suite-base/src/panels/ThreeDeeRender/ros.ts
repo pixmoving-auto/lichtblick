@@ -212,24 +212,6 @@ export type NavPath = Readonly<{
   poses: PoseStamped[];
 }>;
 
-export type AutowarePathPoint = Readonly<{
-  pose: Pose;
-}>;
-
-export type AutowarePath = Readonly<{
-  header: Header;
-  points: AutowarePathPoint[];
-}>;
-
-export type AutowareTrajectoryPoint = Readonly<{
-  pose: Pose;
-}>;
-
-export type AutowareTrajectory = Readonly<{
-  header: Header;
-  points: AutowareTrajectoryPoint[];
-}>;
-
 export type PolygonStamped = {
   header: Header;
   polygon: Polygon;
@@ -347,12 +329,6 @@ addRosDataType(POSE_ARRAY_DATATYPES, "geometry_msgs/PoseArray");
 
 export const NAV_PATH_DATATYPES = new Set<string>();
 addRosDataType(NAV_PATH_DATATYPES, "nav_msgs/Path");
-
-export const AUTOWARE_PATH_DATATYPES = new Set<string>();
-addRosDataType(AUTOWARE_PATH_DATATYPES, "autoware_planning_msgs/Path");
-
-export const AUTOWARE_TRAJECTORY_DATATYPES = new Set<string>();
-addRosDataType(AUTOWARE_TRAJECTORY_DATATYPES, "autoware_planning_msgs/Trajectory");
 
 export const CAMERA_INFO_DATATYPES = new Set<string>();
 addRosDataType(CAMERA_INFO_DATATYPES, "sensor_msgs/CameraInfo");
